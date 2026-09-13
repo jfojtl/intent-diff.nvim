@@ -226,6 +226,19 @@ local function apply_win_opts(win)
   vim.wo[win].wrap = false
 end
 
+--- Rebalance the review panes after inserting the fixed-width sidebar.
+---
+--- The two diff windows are created before the sidebar, so they initially
+--- divide the tab's full width between them.  A later `topleft vsplit` takes
+--- all of its space from the left diff window while leaving the right one at
+--- that old half-tab width.  Neovim fixes this on the next editor resize, but
+--- doing the same native equalisation now avoids the uneven first frame.
+--- `winfixwidth` has already been set on the sidebar, so only the review panes
+--- share the remaining width.
+local function equalize_review_panes()
+  vim.cmd("wincmd =")
+end
+
 --- Open the sidebar split and wire keymaps. Returns a handle.
 function M.create(callbacks)
   hl.ensure()
@@ -243,6 +256,7 @@ function M.create(callbacks)
   vim.bo[bufnr].bufhidden = "hide" -- survives hiding; init.lua's forget_entry deletes it
   vim.bo[bufnr].filetype = "intentdiff"
   apply_win_opts(winid)
+  equalize_review_panes()
 
   local handle = { winid = winid, bufnr = bufnr, meta = {}, visible = true }
 
@@ -331,6 +345,7 @@ function M.create(callbacks)
     handle.winid = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(handle.winid, handle.bufnr)
     apply_win_opts(handle.winid)
+    equalize_review_panes()
     handle.visible = true
     if model then
       handle.update(model)

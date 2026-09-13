@@ -323,6 +323,30 @@ describe("sidebar.layout", function()
 end)
 
 describe("sidebar.create", function()
+  local function callbacks()
+    return {
+      on_select = function() end, on_fold = function() end,
+      on_fold_all = function() end, on_reclassify = function() end,
+      on_close = function() end, on_next_group = function() end,
+      on_prev_group = function() end, on_goto_file = function() end,
+    }
+  end
+
+  it("equalizes the diff panes after taking space for the sidebar", function()
+    vim.cmd("tabnew")
+    local original = vim.api.nvim_get_current_win()
+    vim.cmd("rightbelow vsplit")
+    local modified = vim.api.nvim_get_current_win()
+
+    local handle = sidebar.create(callbacks())
+
+    assert.equals(vim.api.nvim_win_get_width(original),
+      vim.api.nvim_win_get_width(modified))
+    assert.equals(require("intentdiff.config").options.sidebar_width,
+      vim.api.nvim_win_get_width(handle.winid))
+    vim.cmd("tabclose")
+  end)
+
   it("opens a split, renders, and routes <CR> to on_select", function()
     local selected
     local handle = sidebar.create({
@@ -357,12 +381,7 @@ describe("sidebar.create", function()
 
   --- A handle with nothing wired up, for the comment-surface tests below.
   local function bare_handle()
-    return sidebar.create({
-      on_select = function() end, on_fold = function() end,
-      on_fold_all = function() end, on_reclassify = function() end,
-      on_close = function() end, on_next_group = function() end,
-      on_prev_group = function() end, on_goto_file = function() end,
-    })
+    return sidebar.create(callbacks())
   end
 
   -- comment_rows is what signs an intent that carries a comment. It reports

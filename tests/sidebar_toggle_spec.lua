@@ -110,6 +110,20 @@ describe("sidebar show/hide", function()
     assert.equals(mod_buf, vim.api.nvim_win_get_buf(after.modified))
   end)
 
+  it("keeps the diff panes equal after showing the sidebar again", function()
+    local tab, entry = open_ready()
+    local view = require("intentdiff.view")
+    local wins = view.pane_wins(tab)
+
+    require("intentdiff").toggle_sidebar(tab)
+    vim.api.nvim_set_current_win(wins.modified)
+    require("intentdiff").toggle_sidebar(tab)
+
+    assert.is_true(entry.sidebar.visible)
+    assert.equals(vim.api.nvim_win_get_width(wins.original),
+      vim.api.nvim_win_get_width(wins.modified))
+  end)
+
   it("re-renders the current model after showing", function()
     local tab, entry = open_ready()
     require("intentdiff").toggle_sidebar(tab) -- hide
