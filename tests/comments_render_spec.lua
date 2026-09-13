@@ -248,7 +248,7 @@ describe("comments on the painted panes", function()
         keys[#keys + 1] = k
       end
       table.sort(keys)
-      assert.same({ "created_at", "file", "line", "side", "text", "type" }, keys,
+      assert.same({ "created_at", "file", "id", "line", "side", "text", "type" }, keys,
         "a comment made over an intent must carry no field a single-file one lacks")
     end)
 

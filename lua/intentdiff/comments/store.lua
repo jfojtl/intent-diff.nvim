@@ -1,19 +1,30 @@
--- In-memory review comments. ONE STORE PER REVIEW SESSION — `M.new()` returns
--- an independent store, and `comments/init.lua` hangs it off the session entry
--- (`entry.comment_store`), the same token-keyed registry the rest of the plugin
--- uses for concurrency.
+-- In-memory review comments. `M.new()` returns an independent store; the
+-- workspace registry creates exactly one for each branch or revision scope and
+-- shares it with every attached review/source surface.
 --
--- It used to be a module-level singleton, which two review tabs corrupted: the
--- second `:IntentDiff` re-keyed and re-loaded the shared list, so a comment
--- added afterwards in the FIRST tab was saved under the SECOND review's key,
--- and closing either tab blanked both. Nothing here may become module-level
--- mutable state again.
+-- It is not a module-level singleton: different workspace keys must remain
+-- isolated. Sharing is explicit in comments/workspaces.lua.
 --
 -- Deliberately knows nothing about intents or buffers: a comment records WHERE
 -- it sits, and which intent that turns out to be is recomputed at export time
 -- (see comments/export.lua). That is what makes re-classification free —
 -- nothing stored ever goes stale.
 local M = {}
+
+local next_id = 0
+
+local function new_id()
+  next_id = next_id + 1
+  local clock = (vim.uv or vim.loop).hrtime()
+  return ("%x-%x-%x"):format(os.time(), clock % 0xffffffff, next_id)
+end
+
+local function ensure_id(comment)
+  if not comment.id or comment.id == "" then
+    comment.id = new_id()
+  end
+  return comment
+end
 
 --- Inclusive last line a comment covers. A file-level comment (line 0) and an
 --- intent comment cover nothing addressable.
@@ -37,6 +48,13 @@ local function collides(c, candidate)
     return (c.line or 0) == 0 and (candidate.line or 0) == 0
   end
   if (c.side or "new") ~= (candidate.side or "new") then
+    return false
+  end
+  -- A left-side line only has meaning against the base revision it came
+  -- from. Branch workspaces can be viewed against several bases, so the same
+  -- apparent old line in two bases is two distinct coordinates.
+  if (c.side or "new") == "old"
+      and (c.base_revision or "") ~= (candidate.base_revision or "") then
     return false
   end
   local a_start, a_end = span(c)
@@ -75,6 +93,7 @@ function M.new()
 
   --- @return intentdiff.Comment|nil comment, string|nil err
   function self.add(comment)
+    ensure_id(comment)
     for _, existing in ipairs(comments) do
       if collides(existing, comment) then
         return nil, "Comment already exists at this line. Use edit instead."
@@ -113,6 +132,15 @@ function M.new()
     return comments
   end
 
+  function self.get_by_id(id)
+    for _, c in ipairs(comments) do
+      if c.id == id then
+        return c
+      end
+    end
+    return nil
+  end
+
   --- Comments to render in one pane. `side` nil means both sides. File-level
   --- comments carry no side and belong on every pane showing that file.
   function self.get_for_file(file, side)
@@ -129,11 +157,13 @@ function M.new()
 
   --- The comment covering `line`, for edit/delete at the cursor. A range
   --- comment matches any line it spans, both endpoints included.
-  function self.get_at_line(file, line, side)
+  function self.get_at_line(file, line, side, base_revision)
     for _, c in ipairs(comments) do
       if c.file == file and not c.intent_title and (c.side or "new") == (side or "new") then
+        local base_matches = (c.side or "new") ~= "old" or not c.base_revision
+          or not base_revision or c.base_revision == base_revision
         local first, last = span(c)
-        if first and line >= first and line <= last then
+        if base_matches and first and line >= first and line <= last then
           return c
         end
       end
@@ -176,14 +206,41 @@ function M.new()
 
   --- Comments not yet sent to a review service.
   --- @return intentdiff.Comment[]
-  function self.unposted()
+  function self.unposted(target)
     local out = {}
     for _, c in ipairs(comments) do
-      if not c.posted then
+      local posted_here = c.posted ~= nil
+      if target then
+        posted_here = c.posted
+          and c.posted.service == target.service
+          and tostring(c.posted.target) == tostring(target.id)
+      end
+      if not posted_here then
         out[#out + 1] = c
       end
     end
     return out
+  end
+
+
+  --- Update several source-backed locations and notify persistence once.
+  --- `updates` is `{ { id, line, line_end, stale }, ... }`.
+  function self.update_locations(updates)
+    local did_change = false
+    for _, update in ipairs(updates or {}) do
+      local c = self.get_by_id(update.id)
+      if c and (c.line ~= update.line or c.line_end ~= update.line_end
+          or c.stale ~= update.stale) then
+        c.line = update.line
+        c.line_end = update.line_end
+        c.stale = update.stale or nil
+        did_change = true
+      end
+    end
+    if did_change then
+      changed()
+    end
+    return did_change
   end
 
   function self.clear()
@@ -194,6 +251,9 @@ function M.new()
   --- Bulk load. Does NOT fire on_change: this is the disk→memory direction.
   function self.replace(loaded)
     comments = loaded or {}
+    for _, comment in ipairs(comments) do
+      ensure_id(comment)
+    end
   end
 
   --- The persistence listener, registered ONCE here rather than in `attach`
@@ -210,7 +270,14 @@ function M.new()
   --- to it.
   function self.attach(storage_key)
     key = storage_key
-    self.replace(require("intentdiff.comments.storage").load(key))
+    local persistence = require("intentdiff.comments.storage")
+    local loaded = persistence.load(key)
+    local upgraded = false
+    for _, comment in ipairs(loaded) do
+      if not comment.id or comment.id == "" then upgraded = true break end
+    end
+    self.replace(loaded)
+    if upgraded then persistence.save(key, comments) end
   end
 
   --- Stop persisting. The in-memory comments are left alone.

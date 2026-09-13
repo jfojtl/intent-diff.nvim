@@ -38,6 +38,9 @@ end
 --- atomic review down with it.
 --- @return boolean
 function M.covers(hunk_list, comment)
+  if comment.stale then
+    return false
+  end
   if comment.intent_title then
     return false
   end

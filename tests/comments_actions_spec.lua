@@ -45,10 +45,8 @@ describe("comments actions", function()
     end)
   end)
 
-  --- `attach_session` now gives the session entry its own store and returns
-  --- it, so each of these attaches yields a distinct store — exactly what a
-  --- second review tab gets. Every assertion is against the store of the
-  --- attach it is about.
+  --- `attach_session` resolves a workspace store. Live-target reviews on the
+  --- same branch share it; explicit target revisions remain independent.
   describe("session attach", function()
     it("keys a working-tree session by branch", function()
       local repo = require("tests.intentdiff_helpers").make_repo({ ["a.lua"] = "x" })
@@ -56,7 +54,7 @@ describe("comments actions", function()
       first.add({ file = "a.lua", line = 1, side = "new", type = "note", text = "x" })
       -- Re-attaching the same session must find the comment on disk.
       local again = comments.attach_session({ sess = { git_root = repo } })
-      assert.are_not.equals(first, again, "each attach must get its own store")
+      assert.equals(first, again, "one branch must have one in-memory workspace store")
       assert.equals(1, again.count())
     end)
 
@@ -93,7 +91,7 @@ describe("comments actions", function()
     -- storage key to whatever commit HEAD happened to be at the moment it was
     -- opened. The moment the user commits, HEAD moves, the key changes, and
     -- every comment the review holds silently vanishes.
-    it("survives a new commit for a working-tree review, and keeps a HEAD~1-pinned review separate", function()
+    it("survives a new commit and shares all live-target reviews on the branch", function()
       local repo = helpers.make_repo({ ["a.lua"] = "x" })
       local base_before = vim.trim(helpers.git(repo, "rev-parse", "HEAD"))
 
@@ -124,13 +122,13 @@ describe("comments actions", function()
       assert.equals(1, second.count())
       assert.equals("worktree comment", second.get_all()[1].text)
 
-      -- A `:IntentDiff HEAD~1`-shaped review — base pinned away from HEAD,
-      -- target still "WORKING" — must NOT share that key: it is reviewing a
-      -- fixed, explicit revision range, not "whatever the branch is now".
+      -- A `:IntentDiff HEAD~1`-shaped review still targets the live working
+      -- tree, so source notes and both review tabs share the branch workspace.
       local pinned = comments.attach_session({
         sess = { git_root = repo, base_revision = base_before, target_revision = "WORKING" },
       })
-      assert.equals(0, pinned.count())
+      assert.equals(second, pinned)
+      assert.equals(1, pinned.count())
     end)
   end)
 

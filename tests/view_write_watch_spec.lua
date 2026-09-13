@@ -74,7 +74,9 @@ describe("view: stale-on-write", function()
     notices = {}
     real_notify = vim.notify
     vim.notify = function(msg, level)
-      notices[#notices + 1] = { msg = msg, level = level }
+      if tostring(msg):find("intent-diff:", 1, true) then
+        notices[#notices + 1] = { msg = msg, level = level }
+      end
     end
   end)
 

@@ -211,7 +211,7 @@ describe("comments.submit.run (integration)", function()
     -- Already posted BEFORE this run — must be excluded from st.unposted(),
     -- and its stamp must be untouched by this run's mark_posted call.
     local c2 = st.add({ file = "a.lua", line = 2, side = "new", type = "note", text = "two" })
-    st.mark_posted({ c2 }, { service = "github", target = "999", url = "https://old", at = 111 })
+    st.mark_posted({ c2 }, { service = "github", target = "123", url = "https://old", at = 111 })
 
     stub_collect(fake_forge(function(_target, _payload, cb)
       vim.schedule(function() cb({ url = "https://github.com/x/y/pull/123" }) end)
@@ -227,7 +227,7 @@ describe("comments.submit.run (integration)", function()
     assert.equals("https://github.com/x/y/pull/123", c1.posted.url)
     -- c2's PRE-EXISTING stamp, from before this run, is unchanged — proof
     -- that mark_posted was handed only the newly-sent comments, not st.get_all().
-    assert.equals("999", c2.posted.target)
+    assert.equals("123", c2.posted.target)
     assert.equals("https://old", c2.posted.url)
     assert.equals(111, c2.posted.at)
   end)
@@ -392,7 +392,7 @@ describe("comments.submit.run (integration)", function()
   -- nothing happened when a verdict genuinely just landed.
   it("announces the verdict, not a comment count, on a verdict-only submit", function()
     local c1 = st.add({ file = "a.lua", line = 1, side = "new", type = "note", text = "one" })
-    st.mark_posted({ c1 }, { service = "github", target = "999", url = "https://old", at = 111 })
+    st.mark_posted({ c1 }, { service = "github", target = "123", url = "https://old", at = 111 })
 
     stub_collect(fake_forge(function(_t, _payload, cb)
       vim.schedule(function() cb({ url = "https://github.com/x/y/pull/123" }) end)

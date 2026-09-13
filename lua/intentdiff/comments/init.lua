@@ -1,12 +1,10 @@
 -- The action layer: everything the keymaps call. Turns a cursor position into
 -- a comment, and drives popup → store → marks.
 --
--- Every review session owns its own store (`entry.comment_store`, created by
--- attach_session), so two review tabs never see each other's comments and
--- never write under each other's storage key. The keymaps already pass the
--- tabpage they were installed for; `store_for` turns that into the right
--- store via the plugin's own session registry, which is the one lookup that
--- keeps working however the review tab was acquired.
+-- Review sessions and source buffers resolve through a shared review
+-- workspace. The painted pane remains the coordinate system for a review tab;
+-- an ordinary file buffer supplies the same real file/line coordinates
+-- directly.
 --
 -- The pure decision functions (visual_range, list_entries) are separated from
 -- the Neovim plumbing so they can be tested without a review tab. Everything
@@ -14,12 +12,12 @@
 -- plan's row map answers that, for every surface.
 local M = {}
 
-local store = require("intentdiff.comments.store")
-local storage = require("intentdiff.comments.storage")
 local marks = require("intentdiff.comments.marks")
 local popup = require("intentdiff.comments.popup")
 local export = require("intentdiff.comments.export")
 local config = require("intentdiff.config")
+local workspaces = require("intentdiff.comments.workspaces")
+local source_marks = require("intentdiff.comments.source_marks")
 
 --- The painted pane `win` displays, or nil when it shows something else.
 ---
@@ -107,98 +105,52 @@ function M.store_for(tabpage)
   return entry.comment_store
 end
 
---- `git -C git_root <...>`'s first output line, or nil on any failure —
---- including `git` not being executable at all. See intentdiff.git for the
---- E475 hazard this wraps; it lives there, and not in a private copy here,
---- because two copies of an environment workaround is how the next one gets
---- fixed in only one of them.
---- @return string|nil
-local git_rev = require("intentdiff.git").first
-
---- Current branch of `git_root`, for the storage key of a working-tree review.
-local function branch_of(git_root)
-  return git_rev(git_root, "rev-parse", "--abbrev-ref", "HEAD")
-end
-
---- HEAD's commit hash, for is_worktree's "does base_revision still name HEAD"
---- check.
-local function head_hash(git_root)
-  return git_rev(git_root, "rev-parse", "HEAD")
-end
-
---- A working-tree review keys by BRANCH so it survives new commits; anything
---- pinned to explicit revisions keys by the revision pair.
----
---- init.lua sets base_revision/target_revision unconditionally once a review
---- resolves (base_revision = the resolved base hash, target_revision =
---- target_rev or "WORKING") — so a plain `:IntentDiff` working-tree review
---- ends up with BOTH fields populated, exactly like a `:IntentDiff base
---- target` revision-range review. Keying purely on "are both fields set"
---- would therefore always take the revision-pair branch, keying a
---- working-tree review to the current HEAD hash — the moment the user makes
---- a commit, HEAD moves, the key changes, and the review's comments are
---- orphaned. The distinguishing fact is that target_revision == "WORKING"
---- *and* base_revision still names HEAD (i.e. nothing pinned base away from
---- HEAD); a `:IntentDiff HEAD~1`-style review also has target == "WORKING"
---- but a base that is NOT HEAD, and must key by the revision pair so it stays
---- separate from the plain working-tree review.
-local function is_worktree(sess)
-  if not sess.base_revision or not sess.target_revision then
-    return true
-  end
-  if sess.target_revision ~= "WORKING" then
-    return false
-  end
-  return sess.base_revision == head_hash(sess.git_root)
-end
-
---- Give this review its OWN store, pointed at this review's storage key, and
---- load what that key has. The store hangs off the session entry, so it lives
---- and dies with the session and is reachable from any tabpage lookup — two
---- concurrent reviews get two stores and two keys.
+--- Attach this review to its workspace store. Live-target reviews on one
+--- branch share a store; explicit target revisions keep separate stores.
 ---
 --- Called after init.lua assigns base_revision/target_revision, because
 --- is_worktree reads exactly those two fields.
 --- @return table|nil store
 function M.attach_session(entry)
-  local sess = entry and entry.sess
-  if not (sess and sess.git_root) then
-    return nil
-  end
-  local st = store.new()
-  entry.comment_store = st
-  local key
-  if is_worktree(sess) then
-    key = storage.key(sess.git_root, nil, nil, branch_of(sess.git_root))
-  else
-    key = storage.key(sess.git_root, sess.base_revision, sess.target_revision, nil)
-  end
-  -- No derivable key: a working-tree review whose branch cannot be read at all
-  -- (git not executable, or git_root not actually a repository) — the review
-  -- still takes comments, they just do not persist. A detached HEAD is NOT one
-  -- of those cases: `git rev-parse --abbrev-ref HEAD` answers the literal
-  -- "HEAD", which is a non-empty branch name, so storage.key does return a key
-  -- and such a review DOES persist — with every detached-HEAD working-tree
-  -- review of that repo sharing the one key.
-  if key then
-    st.attach(key)
-  end
-  return st
+  local ws = workspaces.attach_session(entry)
+  return ws and ws.store or nil
 end
 
---- Tear down ONE review's comments: stop persisting, drop the store, and wipe
---- the extmarks THIS review drew — in the buffers it drew them in. Takes the
---- entry rather than a tabpage because init.lua's forget_entry has already
---- removed the session from the registry by the time it calls this.
+--- Detach one review surface. The workspace and its source marks remain alive.
 function M.detach_session(entry)
+  local ws = entry and entry.comment_workspace
   local st = entry and entry.comment_store
-  if not st then
-    return
+  local tabpage = entry and entry.sess and entry.sess.tabpage
+  if tabpage then
+    for _, win in ipairs(require("intentdiff.view").diff_wins(tabpage)) do
+      local ok, bufnr = pcall(vim.api.nvim_win_get_buf, win)
+      if ok then marks.clear_buffer(bufnr) end
+    end
   end
-  entry.comment_store = nil
-  st.detach()
-  marks.clear_for(st)
+  workspaces.detach_session(entry)
+  if ws and workspaces.session_count(ws) == 0 and st then marks.clear_for(st) end
 end
+
+local function source_action(opts)
+  local ctx, err = require("intentdiff.comments.context").source(opts)
+  if not ctx then return nil, err end
+  source_marks.ensure(ctx.bufnr, ctx.workspace, ctx.location.file)
+  return ctx
+end
+
+local function refresh_workspace(ws)
+  if not ws then return end
+  source_marks.refresh(ws)
+  workspaces.each_session(ws, function(entry)
+    local tabpage = entry.sess and entry.sess.tabpage
+    if tabpage then
+      marks.refresh(tabpage)
+      M.refresh_sidebar(tabpage)
+    end
+  end)
+end
+
+M.refresh_workspace = refresh_workspace
 
 --- Refusals. Each names the fix, not just the failure: a row that shows no line
 --- of any file cannot carry a comment, and a comment records ONE file.
@@ -356,21 +308,53 @@ end
 --- one that is not a review tab, whose review has been torn down, or whose
 --- review has not attached yet (comments are attached the moment the revisions
 --- resolve, just before the first render).
-local NO_STORE = "no comments available in this tab"
+local NO_STORE = "no comments available here"
+
+local function resolved(tabpage, opts)
+  local entry = entry_for(tabpage)
+  if entry and (entry.comment_workspace or entry.comment_store) then
+    local ws = entry.comment_workspace or {
+      store = entry.comment_store,
+      scope = { git_root = entry.sess and entry.sess.git_root or vim.fn.getcwd() },
+    }
+    if entry.comment_workspace then workspaces.touch(entry) end
+    return { workspace = ws, entry = entry, surface = "review" }
+  end
+  local ctx, err = source_action(opts)
+  if not ctx then return nil, err end
+  return ctx
+end
 
 --- Add a comment at the cursor. `comment_type` nil opens the type picker.
 function M.add(tabpage, comment_type, opts)
-  -- Context first: it gives the precise reason ("no file open", "no intent
-  -- under the cursor", or one of the preview's row/range refusals) where there
-  -- is one.
-  local ctx, err = M.context(tabpage, opts)
-  if not ctx then
-    return notify(err, vim.log.levels.WARN)
+  opts = opts or {}
+  if comment_type then
+    local known = false
+    for _, t in ipairs((config.options.comments or {}).types or {}) do
+      if t.key == comment_type then known = true break end
+    end
+    if not known then
+      local keys = {}
+      for _, t in ipairs((config.options.comments or {}).types or {}) do
+        keys[#keys + 1] = t.key
+      end
+      return notify(("unknown comment type '%s' (use %s)")
+        :format(comment_type, table.concat(keys, ", ")), vim.log.levels.WARN)
+    end
   end
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
+  local action, err = resolved(tabpage, opts)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  local ctx
+  if action.surface == "review" then
+    ctx, err = M.context(tabpage, opts)
+    if not ctx then return notify(err, vim.log.levels.WARN) end
+    if ctx.side == "old" then
+      ctx.base_revision = action.entry.sess and action.entry.sess.base_revision
+    end
+  else
+    ctx = action.location
   end
+  local st = action.workspace.store
   popup.open({ type = comment_type }, function(chosen, text)
     if not (chosen and text) then
       return
@@ -381,14 +365,13 @@ function M.add(tabpage, comment_type, opts)
     if not added then
       return notify(add_err, vim.log.levels.WARN)
     end
-    marks.refresh(tabpage)
-    M.refresh_sidebar(tabpage)
+    refresh_workspace(action.workspace)
     notify(("added %s comment"):format(chosen))
   end)
 end
 
-function M.add_file(tabpage)
-  return M.add(tabpage, nil, { file_level = true })
+function M.add_file(tabpage, comment_type)
+  return M.add(tabpage, comment_type, { file_level = true })
 end
 
 --- The buffer the cursor is in, or nil. The same window `M.context` read the
@@ -423,8 +406,12 @@ local function drifted_at_row(st, tabpage)
   if not (pane and row) then
     return nil
   end
+  local entry = entry_for(tabpage)
+  local base = entry and entry.sess and entry.sess.base_revision
   for _, c in ipairs(st.get_all()) do
-    if not c.intent_title and (c.line or 0) ~= 0 then
+    local compatible = c.side ~= "old" or not c.base_revision or not base
+      or c.base_revision == base
+    if compatible and not c.intent_title and (c.line or 0) ~= 0 then
       local rows, drifted = marks.rows_for_comment(pane, c)
       if drifted then
         for _, r in ipairs(rows) do
@@ -480,7 +467,9 @@ local function at_cursor(tabpage, st, cb)
     end
     return cb(nil)
   end
-  local found = st.get_at_line(ctx.file, ctx.line, ctx.side)
+  local entry = entry_for(tabpage)
+  local found = st.get_at_line(ctx.file, ctx.line, ctx.side,
+    entry and entry.sess and entry.sess.base_revision)
   if not found then
     found = drifted_at_row(st, tabpage)
   end
@@ -488,11 +477,15 @@ local function at_cursor(tabpage, st, cb)
 end
 
 function M.edit(tabpage)
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  local st = action.workspace.store
+  local function found(cb)
+    if action.surface == "review" then return at_cursor(tabpage, st, cb) end
+    local loc = action.location
+    cb(source_marks.comment_at(action.bufnr, action.workspace, loc.file, loc.line))
   end
-  at_cursor(tabpage, st, function(comment)
+  found(function(comment)
     if not comment then
       return notify("no comment here", vim.log.levels.WARN)
     end
@@ -501,24 +494,26 @@ function M.edit(tabpage)
         return
       end
       st.update(comment, chosen, text)
-      marks.refresh(tabpage)
-      M.refresh_sidebar(tabpage)
+      refresh_workspace(action.workspace)
     end)
   end)
 end
 
 function M.delete(tabpage)
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  local st = action.workspace.store
+  local function found(cb)
+    if action.surface == "review" then return at_cursor(tabpage, st, cb) end
+    local loc = action.location
+    cb(source_marks.comment_at(action.bufnr, action.workspace, loc.file, loc.line))
   end
-  at_cursor(tabpage, st, function(comment)
+  found(function(comment)
     if not comment then
       return notify("no comment here", vim.log.levels.WARN)
     end
     st.delete(comment)
-    marks.refresh(tabpage)
-    M.refresh_sidebar(tabpage)
+    refresh_workspace(action.workspace)
     notify("deleted comment")
   end)
 end
@@ -543,10 +538,12 @@ end
 --- what is actually drawn. It therefore reaches every comment on screen —
 --- including, in an intent view, comments in the OTHER files the render shows,
 --- which the old file-scoped walk could not express at all.
-local function comment_rows(st, pane)
+local function comment_rows(st, pane, base_revision)
   local seen, rows = {}, {}
   for _, c in ipairs(st.get_all()) do
-    if not c.intent_title and (c.line or 0) ~= 0 then
+    local compatible = c.side ~= "old" or not c.base_revision or not base_revision
+      or c.base_revision == base_revision
+    if compatible and not c.intent_title and (c.line or 0) ~= 0 then
       for _, row in ipairs(marks.rows_for_comment(pane, c)) do
         if not seen[row] then
           seen[row] = true
@@ -568,16 +565,23 @@ end
 --- whatever intent that row belongs to.
 local function jump(tabpage, forward)
   tabpage = tabpage or vim.api.nvim_get_current_tabpage()
-  local st = M.store_for(tabpage)
-  if not st then
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  if action.surface == "source" then
+    local loc = action.location
+    if not source_marks.jump(action.bufnr, action.workspace, loc.file, forward) then
+      notify("no more comments")
+    end
     return
   end
+  local st = action.workspace.store
   local win = vim.api.nvim_get_current_win()
   local pane, cur = pane_for_win(tabpage, win)
   if not (in_diff_pane(tabpage, win) and pane) then
     return notify("comment navigation only works in a diff pane", vim.log.levels.WARN)
   end
-  local rows = comment_rows(st, pane)
+  local entry = entry_for(tabpage)
+  local rows = comment_rows(st, pane, entry and entry.sess and entry.sess.base_revision)
   local target
   if forward then
     for _, row in ipairs(rows) do
@@ -659,10 +663,10 @@ end
 --- guessing.
 function M.list(tabpage)
   tabpage = tabpage or vim.api.nvim_get_current_tabpage()
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
-  end
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  local st = action.workspace.store
+  source_marks.sync(action.workspace)
   local entries = M.list_entries(st)
   if #entries == 0 then
     return notify("no comments yet")
@@ -678,6 +682,17 @@ function M.list(tabpage)
     -- An intent comment lives on a sidebar row and a file-level comment hangs
     -- above line 1: neither addresses a line to jump to.
     if c.intent_title or (c.line or 0) == 0 then
+      return
+    end
+    if action.surface == "source" then
+      if c.side == "old" then
+        return notify("old-side comments open from a review with the matching base",
+          vim.log.levels.WARN)
+      end
+      local path = action.workspace.scope.git_root .. "/" .. c.file
+      vim.cmd("edit " .. vim.fn.fnameescape(path))
+      pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, c.line), 0 })
+      source_marks.attach_current(vim.api.nvim_get_current_buf())
       return
     end
     -- The painted plan is the authority on what is on screen, and it answers
@@ -700,30 +715,44 @@ end
 
 local function model_of(tabpage)
   local entry = entry_for(tabpage)
-  return entry and entry.model or { groups = {} }
+  if entry and entry.comment_workspace then
+    local model, base = workspaces.model(entry.comment_workspace, entry)
+    if base then
+      model = vim.tbl_extend("force", {}, model, { _intentdiff_base_revision = base })
+    end
+    return model
+  end
+  if entry then return entry.model or { groups = {} } end
+  local action = resolved(tabpage)
+  if action then
+    local model, base = workspaces.model(action.workspace)
+    if base then
+      model = vim.tbl_extend("force", {}, model, { _intentdiff_base_revision = base })
+    end
+    return model
+  end
+  return { groups = {} }
 end
 
 function M.export_clipboard(tabpage)
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
-  end
-  export.to_clipboard(st.get_all(), model_of(tabpage))
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  source_marks.sync(action.workspace)
+  export.to_clipboard(action.workspace.store.get_all(), model_of(tabpage))
 end
 
 --- Path last used this session, so the prompt is pre-filled with it.
 local last_path = nil
 
 function M.export_file(tabpage, path)
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
-  end
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  local st = action.workspace.store
+  source_marks.sync(action.workspace)
   if st.count() == 0 then
     return notify("no comments to export", vim.log.levels.WARN)
   end
-  local entry = entry_for(tabpage)
-  local root = entry and entry.sess and entry.sess.git_root or vim.fn.getcwd()
+  local root = action.workspace.scope.git_root
   local function write(chosen)
     if not chosen or chosen == "" then
       return
@@ -749,10 +778,9 @@ function M.export_file(tabpage, path)
 end
 
 function M.clear(tabpage)
-  local st = M.store_for(tabpage)
-  if not st then
-    return notify(NO_STORE, vim.log.levels.WARN)
-  end
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  local st = action.workspace.store
   if st.count() == 0 then
     return notify("no comments to clear")
   end
@@ -762,11 +790,7 @@ function M.clear(tabpage)
     return
   end
   st.clear()
-  -- Only THIS review's marks: clear_all() used to blank a second review tab's
-  -- boxes as well.
-  marks.clear_for(st)
-  marks.refresh(tabpage)
-  M.refresh_sidebar(tabpage)
+  refresh_workspace(action.workspace)
   notify("cleared all comments")
 end
 
@@ -790,7 +814,9 @@ end
 --- lives in comments/submit.lua; this is the name the keymap and command bind
 --- to.
 function M.submit(tabpage)
-  require("intentdiff.comments.submit").run(tabpage)
+  local action, err = resolved(tabpage)
+  if not action then return notify(err or NO_STORE, vim.log.levels.WARN) end
+  require("intentdiff.comments.submit").run(tabpage, action)
 end
 
 --- Re-sign the sidebar's group rows. The row list comes from the sidebar
@@ -800,6 +826,103 @@ function M.refresh_sidebar(tabpage)
   if entry and entry.comment_store and entry.sidebar and entry.sidebar.comment_rows then
     marks.render_sidebar(entry.comment_store, entry.sidebar.bufnr, entry.sidebar.comment_rows())
   end
+end
+
+local SOURCE_DESCS = {
+  add_comment = "intent-diff: add a source comment",
+  add_note = "intent-diff: add a source note",
+  add_suggestion = "intent-diff: add a source suggestion",
+  add_issue = "intent-diff: add a source issue",
+  add_praise = "intent-diff: add source praise",
+  add_file_comment = "intent-diff: comment on the source file",
+  edit_comment = "intent-diff: edit the source comment",
+  delete_comment = "intent-diff: delete the source comment",
+  list_comments = "intent-diff: list branch comments",
+  next_comment = "intent-diff: next source comment",
+  prev_comment = "intent-diff: previous source comment",
+  export_clipboard = "intent-diff: copy branch comments as Markdown",
+  export_file = "intent-diff: write branch comments to a file",
+  clear_comments = "intent-diff: delete every branch comment",
+  submit_review = "intent-diff: submit branch comments to the pull request",
+  open_review = "intent-diff: open the branch review",
+}
+
+function M.install_source_keymaps(bufnr)
+  if not config.comments_source_enabled() then return end
+  require("intentdiff.keymaps").install(bufnr, "source", {
+    add_comment = function() M.add() end,
+    add_note = function() M.add(nil, "note") end,
+    add_suggestion = function() M.add(nil, "suggestion") end,
+    add_issue = function() M.add(nil, "issue") end,
+    add_praise = function() M.add(nil, "praise") end,
+    add_file_comment = function() M.add_file() end,
+    edit_comment = function() M.edit() end,
+    delete_comment = function() M.delete() end,
+    list_comments = function() M.list() end,
+    next_comment = function() M.next() end,
+    prev_comment = function() M.prev() end,
+    export_clipboard = function() M.export_clipboard() end,
+    export_file = function() M.export_file() end,
+    clear_comments = function() M.clear() end,
+    submit_review = function() M.submit() end,
+    open_review = function() require("intentdiff").open("") end,
+  }, SOURCE_DESCS)
+  local km = (config.options.keymaps or {}).source or {}
+  for _, record in ipairs({
+    { "add_comment", nil }, { "add_note", "note" },
+    { "add_suggestion", "suggestion" }, { "add_issue", "issue" },
+    { "add_praise", "praise" },
+  }) do
+    require("intentdiff.keymaps").each(km[record[1]], function(lhs)
+      pcall(vim.keymap.set, "x", lhs, function()
+        vim.cmd("normal! \27")
+        local first, last = M.visual_range(vim.fn.line("'<"), vim.fn.line("'>"))
+        M.add(nil, record[2], { line = first, line_end = last })
+      end, { buffer = bufnr, nowait = true, desc = SOURCE_DESCS[record[1]] })
+    end)
+  end
+end
+
+local source_setup = false
+function M.setup_source()
+  if source_setup then return end
+  source_setup = true
+  local group = vim.api.nvim_create_augroup("IntentDiffSourceComments", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufFilePost" }, {
+    group = group,
+    callback = function(args)
+      if not config.comments_source_enabled() then return end
+      if args.event == "BufFilePost" then workspaces.invalidate_source(args.buf) end
+      local ok, ws, file = pcall(function()
+        local a, b = workspaces.source_for_buffer(args.buf)
+        return a, b
+      end)
+      if ok and ws then
+        source_marks.attach(args.buf, ws, file)
+        M.install_source_keymaps(args.buf)
+      else
+        source_marks.clear_buffer(args.buf)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = group,
+    callback = function(args) source_marks.sync_buffer(args.buf) end,
+  })
+  vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+    group = group,
+    callback = function(args)
+      source_marks.sync_buffer(args.buf)
+      source_marks.clear_buffer(args.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd("TabEnter", {
+    group = group,
+    callback = function()
+      local entry = entry_for(vim.api.nvim_get_current_tabpage())
+      if entry and entry.comment_workspace then workspaces.touch(entry) end
+    end,
+  })
 end
 
 return M

@@ -135,6 +135,26 @@ describe("comments.export", function()
     assert.is_truthy(md:match("## Unmatched comments"))
   end)
 
+  it("labels stale coordinates and leaves them unmatched", function()
+    local md = export.generate({
+      { file = "src/api/routes.ts", line = 5, side = "new", stale = true,
+        type = "note", text = "deleted anchor" },
+    }, model())
+    assert.is_truthy(md:match("src/api/routes%.ts:5 %(stale%)"))
+    assert.is_truthy(md:match("## Unmatched comments"))
+  end)
+
+  it("leaves old-side comments from another base unmatched", function()
+    local m = model()
+    m._intentdiff_base_revision = "current-base"
+    local md = export.generate({
+      { file = "src/api/routes.ts", line = 5, side = "old", base_revision = "older-base",
+        type = "note", text = "old context" },
+    }, m)
+    assert.is_truthy(md:match("src/api/routes%.ts:~5 @older%-ba"))
+    assert.is_truthy(md:match("## Unmatched comments"))
+  end)
+
   it("sends an intent comment with no matching group to Unmatched", function()
     local md = export.generate({
       { intent_title = "A group that no longer exists", type = "note", text = "orphan" },

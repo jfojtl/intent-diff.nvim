@@ -86,6 +86,10 @@ M.defaults = {
   -- Markdown for an agent to act on. See :IntentDiffCommentsYank / …Write.
   comments = {
     enabled = true,
+    source = {
+      enabled = true,
+      show_marks = true,
+    },
     -- The order the popup cycles them in. A type's highlight groups are
     -- derived from its key — see highlight.comment_groups.
     types = {
@@ -192,6 +196,27 @@ M.defaults = {
       popup_submit = "<C-s>",
       popup_cancel = "q",
     },
+    -- Ordinary editable files. Commands are always available, while mappings
+    -- are opt-in so enabling intent-diff does not claim keys in every Git
+    -- buffer a user opens.
+    source = {
+      add_comment = false,
+      add_note = false,
+      add_suggestion = false,
+      add_issue = false,
+      add_praise = false,
+      add_file_comment = false,
+      edit_comment = false,
+      delete_comment = false,
+      list_comments = false,
+      next_comment = false,
+      prev_comment = false,
+      export_clipboard = false,
+      export_file = false,
+      clear_comments = false,
+      submit_review = false,
+      open_review = false,
+    },
   },
 }
 
@@ -273,6 +298,10 @@ M.options = vim.deepcopy(M.defaults)
 --- without an `enabled` key) leaves it on, matching the default.
 function M.comments_enabled()
   return (M.options.comments or {}).enabled ~= false
+end
+
+function M.comments_source_enabled()
+  return M.comments_enabled() and ((M.options.comments or {}).source or {}).enabled ~= false
 end
 
 function M.setup(opts)

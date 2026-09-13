@@ -35,6 +35,14 @@ end
 --- occupies that position.
 local function group_index(comment, model)
   local groups = (model and model.groups) or {}
+  if comment.stale then
+    return nil
+  end
+  if comment.side == "old" and comment.base_revision
+      and model and model._intentdiff_base_revision
+      and comment.base_revision ~= model._intentdiff_base_revision then
+    return nil
+  end
   if comment.intent_title then
     for gi, g in ipairs(groups) do
       if g.title == comment.intent_title then
@@ -73,10 +81,14 @@ function M.location(c)
     return c.file
   end
   local mark = (c.side == "old") and "~" or ""
-  if c.line_end and c.line_end ~= c.line then
-    return ("%s:%s%d-%s%d"):format(c.file, mark, c.line, mark, c.line_end)
+  local suffix = c.stale and " (stale)" or ""
+  if c.side == "old" and c.base_revision then
+    suffix = suffix .. " @" .. tostring(c.base_revision):sub(1, 8)
   end
-  return ("%s:%s%d"):format(c.file, mark, c.line)
+  if c.line_end and c.line_end ~= c.line then
+    return ("%s:%s%d-%s%d%s"):format(c.file, mark, c.line, mark, c.line_end, suffix)
+  end
+  return ("%s:%s%d%s"):format(c.file, mark, c.line, suffix)
 end
 
 local location = M.location

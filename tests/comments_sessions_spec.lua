@@ -19,7 +19,7 @@ local function attach(repo, base, target)
 end
 
 local function key_of(repo, base, target)
-  return storage.key(repo, base, target, nil)
+  return storage.key((vim.uv or vim.loop).fs_realpath(repo) or repo, base, target, nil)
 end
 
 local function scratch(nlines)

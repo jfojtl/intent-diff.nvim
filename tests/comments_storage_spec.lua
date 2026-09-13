@@ -98,6 +98,19 @@ describe("comments.storage", function()
     assert.equals(7, s.get_all()[1].line)
   end)
 
+  it("persists stable IDs when upgrading comments written by an older version", function()
+    storage.save("legacy-id", {
+      { file = "a.lua", line = 7, side = "new", type = "note", text = "hi", created_at = 1 },
+    })
+    s.attach("legacy-id")
+    local id = s.get_all()[1].id
+    assert.is_string(id)
+
+    local reopened = store.new()
+    reopened.attach("legacy-id")
+    assert.equals(id, reopened.get_all()[1].id)
+  end)
+
   it("attach persists every later change", function()
     s.attach("k6")
     s.add({ file = "a.lua", line = 2, side = "new", type = "issue", text = "z" })

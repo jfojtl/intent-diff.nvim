@@ -257,12 +257,14 @@ end
 --- they still exist, still export, and must not error here. Intent comments
 --- address no line at all and live on a sidebar row.
 --- @return table[] { comment, rows, above } — rows 1-indexed, ascending
-local function placements(store, pane, anchors)
+local function placements(store, pane, anchors, base_revision)
   local out = {}
   for _, c in ipairs(store.get_all()) do
     -- Intent comments live on a sidebar row and address no line, so they are
     -- simply not candidates here.
-    if not c.intent_title then
+    local compatible_base = c.side ~= "old" or not c.base_revision
+      or not base_revision or c.base_revision == base_revision
+    if not c.intent_title and compatible_base then
       if (c.line or 0) == 0 then
         local row = anchors[c.file]
         if row then
@@ -285,14 +287,14 @@ end
 --- row shows, so one file and a whole intent are the same call.
 --- `anchors` may be omitted, in which case they are derived from this pane
 --- alone — correct whenever there is only one pane to be consistent with.
-function M.render_pane(store, bufnr, pane, anchors)
+function M.render_pane(store, bufnr, pane, anchors, base_revision)
   if not (store and bufnr and vim.api.nvim_buf_is_valid(bufnr) and pane) then
     return
   end
   anchors = anchors or M.file_anchors({ modified = pane })
   vim.api.nvim_buf_clear_namespace(bufnr, M.ns, 0, -1)
   remember(store, bufnr)
-  for _, placement in ipairs(placements(store, pane, anchors)) do
+  for _, placement in ipairs(placements(store, pane, anchors, base_revision)) do
     if placement.above then
       draw_file_level(bufnr, placement.comment, placement.rows[1] - 1)
     else
@@ -318,7 +320,7 @@ end
 --- pane, nothing painted) must still clear, which is why the clearing loop runs
 --- before the early return: padding set while a buffer was previously shown
 --- side-by-side would otherwise survive a layout toggle forever.
-function M.align_panes(store, panes, anchors)
+function M.align_panes(store, panes, anchors, base_revision)
   for _, entry in ipairs(panes) do
     if vim.api.nvim_buf_is_valid(entry.bufnr) then
       pcall(vim.api.nvim_buf_clear_namespace, entry.bufnr, M.ns_padding, 0, -1)
@@ -333,7 +335,7 @@ function M.align_panes(store, panes, anchors)
   --- 0-indexed row -> total box height drawn on it in this pane.
   local function heights(entry)
     local map = {}
-    for _, placement in ipairs(placements(store, entry.pane, anchors)) do
+    for _, placement in ipairs(placements(store, entry.pane, anchors, base_revision)) do
       local row = placement.rows[#placement.rows] - 1
       map[row] = (map[row] or 0) + #vim.split(placement.comment.text or "", "\n") + 2
     end
@@ -402,6 +404,13 @@ function M.clear_for(store)
   end
 end
 
+function M.clear_buffer(bufnr)
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    pcall(vim.api.nvim_buf_clear_namespace, bufnr, M.ns, 0, -1)
+    pcall(vim.api.nvim_buf_clear_namespace, bufnr, M.ns_padding, 0, -1)
+  end
+end
+
 --- Re-render every surface of a review tab. Called after any pane rebuild and
 --- after every store mutation.
 ---
@@ -419,12 +428,14 @@ function M.refresh(tabpage)
     return
   end
   local view = require("intentdiff.view")
+  local session = require("intentdiff")._session(tabpage)
+  local base_revision = session and session.sess and session.sess.base_revision
   local panes = view.painted_panes(tabpage)
   local anchors = M.file_anchors(view.current_plan(tabpage))
   for _, entry in ipairs(panes) do
-    M.render_pane(store, entry.bufnr, entry.pane, anchors)
+    M.render_pane(store, entry.bufnr, entry.pane, anchors, base_revision)
   end
-  M.align_panes(store, panes, anchors)
+  M.align_panes(store, panes, anchors, base_revision)
 end
 
 return M

@@ -17,6 +17,16 @@ local next_token = 0
 
 function M.setup(opts)
   require("intentdiff.config").setup(opts)
+  if require("intentdiff.config").comments_source_enabled() then
+    vim.schedule(function()
+      pcall(function()
+        require("intentdiff.comments").setup_source()
+        require("intentdiff.comments.source_marks").attach_current()
+      end)
+    end)
+  else
+    require("intentdiff.comments.source_marks").clear_all()
+  end
 end
 
 --- Stop and clear `entry.elapsed_timer` if one is armed. Shared by every path

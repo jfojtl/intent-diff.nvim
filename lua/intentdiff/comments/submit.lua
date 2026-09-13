@@ -112,7 +112,7 @@ end
 --- Stamping happens ONLY on success. The reviews API is atomic, so a failure
 --- means nothing reached the service and marking anything posted would strand
 --- real feedback with no way to resend it.
-local function post(entry, tabpage, state, payload, sent_comments)
+local function post(workspace, entry, tabpage, state, payload, sent_comments)
   state.target.git_root = state.git_root
   state.forge.submit(state.target, payload, function(result, err, kind)
     vim.schedule(function()
@@ -124,13 +124,13 @@ local function post(entry, tabpage, state, payload, sent_comments)
             "&Yes\n&No", 2)
           if answer == 1 then
             payload.verdict = "comment"
-            return post(entry, tabpage, state, payload, sent_comments)
+            return post(workspace, entry, tabpage, state, payload, sent_comments)
           end
           return
         end
         return notify(err or "submit failed", vim.log.levels.ERROR)
       end
-      local st = entry.comment_store
+      local st = workspace and workspace.store or entry and entry.comment_store
       if st then
         st.mark_posted(sent_comments, {
           service = state.target.service,
@@ -139,8 +139,12 @@ local function post(entry, tabpage, state, payload, sent_comments)
           at = os.time(),
         })
       end
-      require("intentdiff.comments.marks").refresh(tabpage)
-      require("intentdiff.comments").refresh_sidebar(tabpage)
+      if workspace then
+        require("intentdiff.comments").refresh_workspace(workspace)
+      else
+        require("intentdiff.comments.marks").refresh(tabpage)
+        require("intentdiff.comments").refresh_sidebar(tabpage)
+      end
       if #sent_comments == 0 then
         -- verdict_only: every comment was already posted, so "submitted 0
         -- comment(s)" would read as if nothing happened when a verdict
@@ -150,9 +154,9 @@ local function post(entry, tabpage, state, payload, sent_comments)
         notify(("submitted %d comment(s) to PR #%s — %s")
           :format(#sent_comments, state.target.id, result.url or ""))
       end
-      local answer = vim.fn.confirm("Close the review tab?", "&Yes\n&No", 2)
-      if answer == 1 then
-        require("intentdiff").close(tabpage)
+      if entry then
+        local answer = vim.fn.confirm("Close the review tab?", "&Yes\n&No", 2)
+        if answer == 1 then require("intentdiff").close(tabpage) end
       end
     end)
   end)
@@ -179,7 +183,15 @@ local function compose(state, pf, to_send, model)
       mode = "general"
       reason = err or "cannot read the PR diff"
     else
-      anchorable = anchor.predicate(hunk_list)
+      local covered = anchor.predicate(hunk_list)
+      anchorable = function(c)
+        if c.stale then return false end
+        if c.side == "old" and c.base_revision
+            and c.base_revision ~= state.merge_base then
+          return false
+        end
+        return covered(c)
+      end
     end
   end
   local payload = require("intentdiff.comments.payload").build(to_send, model, mode, anchorable)
@@ -187,7 +199,7 @@ local function compose(state, pf, to_send, model)
 end
 
 --- Ask for a verdict, then post the payload that was already built.
-local function choose_verdict(entry, tabpage, state, payload, to_send)
+local function choose_verdict(workspace, entry, tabpage, state, payload, to_send)
   local choices = M.verdict_choices(state.forge.capabilities())
   vim.ui.select(choices, {
     prompt = ("Submit review to PR #%s"):format(state.target.id),
@@ -197,15 +209,16 @@ local function choose_verdict(entry, tabpage, state, payload, to_send)
       return notify("cancelled — nothing was posted")
     end
     payload.verdict = choice.verdict
-    post(entry, tabpage, state, payload, to_send)
+    post(workspace, entry, tabpage, state, payload, to_send)
   end)
 end
 
 --- The whole flow, from a key press to a posted review.
-function M.run(tabpage)
+function M.run(tabpage, action)
   tabpage = tabpage or vim.api.nvim_get_current_tabpage()
-  local entry = require("intentdiff")._session(tabpage)
-  local st = entry and entry.comment_store
+  local entry = action and action.entry or require("intentdiff")._session(tabpage)
+  local workspace = action and action.workspace or entry and entry.comment_workspace
+  local st = workspace and workspace.store or entry and entry.comment_store
   if not st then
     return notify("no comments available in this tab", vim.log.levels.WARN)
   end
@@ -213,9 +226,12 @@ function M.run(tabpage)
   if #all == 0 then
     return notify("no comments to submit", vim.log.levels.WARN)
   end
-  local git_root = entry.sess and entry.sess.git_root
+  local git_root = workspace and workspace.scope.git_root or entry.sess and entry.sess.git_root
   if not git_root then
     return notify("this review has no repository to submit to", vim.log.levels.WARN)
+  end
+  if workspace then
+    require("intentdiff.comments.source_marks").sync(workspace)
   end
 
   local forges = require("intentdiff.forges")
@@ -231,17 +247,33 @@ function M.run(tabpage)
       -- `:IntentDiff v1.0 v1.1` review inline, because HEAD does match the PR
       -- head and the working tree is clean; the comments would then land on
       -- whichever PR lines happen to share those numbers.
-      state.target_revision = entry.sess.target_revision
-      state.base_revision = entry.sess.base_revision
+      if entry then
+        state.target_revision = entry.sess.target_revision
+        state.base_revision = entry.sess.base_revision
+      else
+        state.target_revision = "WORKING"
+      end
       if state.target then
         state.merge_base = require("intentdiff.comments.anchor")
           .merge_base(git_root, state.target.base_ref)
+        if not entry then state.base_revision = state.merge_base end
         -- Not used to DECIDE anything — only to explain a base mismatch in
         -- terms the user can act on, instead of two hashes they cannot.
         state.base_drift = forges.base_drift(git_root, state.target.base_ref)
       end
+      if workspace then
+        state.dirty_files = state.dirty_files or {}
+        local seen = {}
+        for _, file in ipairs(state.dirty_files or {}) do seen[file] = true end
+        for _, file in ipairs(require("intentdiff.comments.source_marks").modified_files(workspace)) do
+          if not seen[file] then
+            state.dirty_files[#state.dirty_files + 1] = file
+            seen[file] = true
+          end
+        end
+      end
       local pf = forges.preflight(state)
-      local unposted = st.unposted()
+      local unposted = st.unposted(state.target)
       -- Nothing unposted means a verdict-only submit: the store's comments all
       -- reached the PR in an earlier sitting, and re-sending them would open a
       -- second thread on every line.
@@ -253,7 +285,11 @@ function M.run(tabpage)
       -- compose, and `state.target` may not even exist.
       local payload, effective
       if pf.mode == "inline" or pf.mode == "general" then
-        payload, effective = compose(state, pf, to_send, entry.model or { groups = {} })
+        local model = entry and entry.model
+        if not model and workspace then
+          model = require("intentdiff.comments.workspaces").model(workspace)
+        end
+        payload, effective = compose(state, pf, to_send, model or { groups = {} })
       end
 
       local plan = M.plan(state, pf, #unposted, #all, effective)
@@ -264,7 +300,7 @@ function M.run(tabpage)
       if answer ~= 1 then
         return notify("cancelled — nothing was posted")
       end
-      choose_verdict(entry, tabpage, state, payload, to_send)
+      choose_verdict(workspace, entry, tabpage, state, payload, to_send)
     end)
   end)
 end

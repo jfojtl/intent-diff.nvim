@@ -1128,12 +1128,16 @@ describe("comments in a review tab", function()
     require("intentdiff.config").setup({})
   end)
 
-  it("registers the four comment commands", function()
+  it("registers the source and workspace comment commands", function()
     local cmds = vim.api.nvim_get_commands({})
+    assert.is_truthy(cmds.IntentDiffComment)
+    assert.is_truthy(cmds.IntentDiffCommentFile)
     assert.is_truthy(cmds.IntentDiffCommentsYank)
     assert.is_truthy(cmds.IntentDiffCommentsWrite)
     assert.is_truthy(cmds.IntentDiffCommentsList)
     assert.is_truthy(cmds.IntentDiffCommentsClear)
+    assert.is_truthy(cmds.IntentDiffCommentsSubmit)
+    assert.is_truthy(cmds.IntentDiffCommentsOpen)
   end)
 
   -- The commands are registered UNCONDITIONALLY (plugin/intentdiff.lua runs
@@ -1535,7 +1539,7 @@ describe("comments in a review tab", function()
   -- and re-load the ONE shared store, so a comment added AFTERWARDS in the
   -- first tab was written under the second review's key, and closing either tab
   -- blanked the other.
-  it("keeps two concurrent review tabs' comments apart, on disk and on screen", function()
+  it("shares one branch workspace across concurrent live-target review tabs", function()
     local repo = helpers.make_repo({ ["a.lua"] = table.concat(vim.fn.range(1, 40), "\n") })
     helpers.write_file(repo, "a.lua", "SECOND\n" .. table.concat(vim.fn.range(2, 40), "\n"))
     helpers.git(repo, "add", "-A")
@@ -1588,8 +1592,7 @@ describe("comments in a review tab", function()
     -- file.
     local ok, err = pcall(function()
 
-    -- A plain working-tree review (branch-keyed) and a HEAD~1-pinned one
-    -- (revision-pair-keyed): two tabs, two keys.
+    -- Both reviews target WORKING; only their bases differ.
     local tab_a, entry_a = open("")
     -- The second `:IntentDiff` is issued from an ordinary tab, as a user
     -- would, rather than from inside the first review's own pane.
@@ -1598,27 +1601,26 @@ describe("comments in a review tab", function()
     local tab_b, entry_b = open("HEAD~1")
     pcall(vim.api.nvim_win_close, vim.api.nvim_tabpage_list_wins(scratch_tab)[1], true)
     assert.are_not.equals(tab_a, tab_b, "the second review must open its own tab")
-    assert.are_not.equals(entry_a.comment_store, entry_b.comment_store)
+    assert.equals(entry_a.comment_store, entry_b.comment_store)
 
     local storage = require("intentdiff.comments.storage")
     local root = entry_a.sess.git_root
     local branch = vim.trim(helpers.git(root, "rev-parse", "--abbrev-ref", "HEAD"))
     local key_a = storage.key(root, nil, nil, branch)
-    local key_b = storage.key(root, entry_b.sess.base_revision, entry_b.sess.target_revision, nil)
-    assert.are_not.equals(key_a, key_b, "the two keys must differ for this to mean anything")
+    local legacy_key = storage.key(root, entry_b.sess.base_revision, entry_b.sess.target_revision, nil)
 
     -- The corruption case: a comment added in tab A *after* tab B opened.
     entry_a.comment_store.add({ file = "a.lua", line = 3, side = "new", type = "issue", text = "for A" })
     entry_b.comment_store.add({ file = "a.lua", line = 9, side = "new", type = "note", text = "for B" })
 
-    local on_disk_a, on_disk_b = storage.load(key_a), storage.load(key_b)
-    assert.equals(1, #on_disk_a)
-    assert.equals("for A", on_disk_a[1].text)
-    assert.equals(1, #on_disk_b)
-    assert.equals("for B", on_disk_b[1].text)
+    local on_disk = storage.load(key_a)
+    assert.equals(2, #on_disk)
+    assert.equals("for A", on_disk[1].text)
+    assert.equals("for B", on_disk[2].text)
+    assert.equals(0, #storage.load(legacy_key))
 
-    assert.equals(1, entry_a.comment_store.count())
-    assert.equals(1, entry_b.comment_store.count())
+    assert.equals(2, entry_a.comment_store.count())
+    assert.equals(2, entry_b.comment_store.count())
 
     -- Closing A leaves B's comments in memory, still persisting, and still
     -- rendered.
@@ -1630,10 +1632,9 @@ describe("comments in a review tab", function()
     assert.is_nil(require("intentdiff.comments").store_for(tab_a))
     assert.equals(b_store, require("intentdiff.comments").store_for(tab_b),
       "closing one review must not detach the other")
-    assert.equals(1, b_store.count())
-    assert.equals("for B", b_store.get_all()[1].text)
+    assert.equals(2, b_store.count())
     b_store.add({ file = "a.lua", line = 20, side = "new", type = "praise", text = "later in B" })
-    assert.equals(2, #storage.load(key_b), "B must still be persisting under its own key")
+    assert.equals(3, #storage.load(key_a), "the shared workspace must keep persisting")
 
     end) -- pcall
     for _, tab in ipairs(opened) do
@@ -1650,7 +1651,7 @@ describe("comments in a review tab", function()
   -- working-tree branch for EVERY review, and a `:IntentDiff HEAD~1` review
   -- both loads and overwrites the working-tree review's comments. Here that
   -- would write the branch-keyed file and this test would fail.
-  it("keys a revision-pinned review by its revisions, not by the branch", function()
+  it("keys a HEAD~1-to-working-tree review by branch", function()
     local repo = helpers.make_repo({ ["a.lua"] = table.concat(vim.fn.range(1, 40), "\n") })
     helpers.write_file(repo, "a.lua", "SECOND\n" .. table.concat(vim.fn.range(2, 40), "\n"))
     helpers.git(repo, "add", "-A")
@@ -1688,10 +1689,10 @@ describe("comments in a review tab", function()
     local pair_key = storage.key(root, entry.sess.base_revision, entry.sess.target_revision, nil)
     assert.are_not.equals(branch_key, pair_key, "the two keys must differ for this to mean anything")
 
-    assert.equals(1, vim.fn.filereadable(storage.path(pair_key)),
-      "a HEAD~1-pinned review must persist under its revision pair")
-    assert.equals(0, vim.fn.filereadable(storage.path(branch_key)),
-      "attaching before the revisions are known would key it by branch instead")
+    assert.equals(1, vim.fn.filereadable(storage.path(branch_key)),
+      "a live-target review must persist under its branch workspace")
+    assert.equals(0, vim.fn.filereadable(storage.path(pair_key)),
+      "the old revision-pair location is only a migration source")
 
     require("intentdiff").close(tab)
   end)

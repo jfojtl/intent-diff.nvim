@@ -154,6 +154,20 @@ clipboard, `<localleader>cw` writes it to `.intentdiff-review.md`, and
 comment under the intent it belongs to, giving a coding agent both the purpose
 of the change and the feedback it needs to address.
 
+Comments also work from ordinary editable files. Run
+`:IntentDiffComment issue` on the cursor line, apply it to a visual or Ex
+range, or use `:IntentDiffCommentFile` for the whole file. Source comments
+belong to the current repository and branch, so they appear in any
+working-tree review opened later. Their signs follow lines while the buffer is
+edited.
+
+The existing list, yank, write, clear, and submit commands resolve that branch
+workspace when run from a source buffer. Clipboard and file exports are flat
+when no intent-diff model is open; with a live review they use its intent
+headings. Use `:IntentDiffCommentsOpen` to open the grouped working-tree
+review explicitly. Source mappings are opt-in under `keymaps.source`, so the
+plugin does not claim keys in every Git buffer by default.
+
 ### Submit feedback to a GitHub pull request
 
 With the authenticated [`gh` CLI](https://cli.github.com) installed, review
@@ -163,6 +177,11 @@ intent-diff submits one atomic review. When local `HEAD`, the PR head, and the
 reviewed base line up, comments are attached inline; otherwise intent-diff
 explains why and offers the same feedback as a general PR comment. Submitted
 comments are marked locally so a later pass does not post them twice.
+
+Source notes may address lines outside the PR diff. Those comments remain in
+the review body, while valid diff lines are posted inline. A commented file
+with saved or unsaved local changes makes the whole submission a general
+comment, and the confirmation explains that before anything is posted.
 
 ### Use Codex
 
@@ -344,6 +363,10 @@ Defaults, passed via `opts` (or `require("intentdiff").setup(opts)`):
   -- Markdown for an agent to act on.
   comments = {
     enabled = true,
+    source = {
+      enabled = true,    -- commands and marks in ordinary Git file buffers
+      show_marks = true, -- signs and range highlights in source files
+    },
 
     -- Comment types, in the order the popup cycles them. Each needs a name
     -- and an icon; its highlight groups are derived from `key` — see
@@ -451,6 +474,26 @@ Defaults, passed via `opts` (or `require("intentdiff").setup(opts)`):
       popup_cycle_type = "<Tab>",
       popup_submit = "<C-s>",
       popup_cancel = "q",
+    },
+    -- Ordinary source files. All mappings are disabled by default; opt into
+    -- only the editing keys you want intent-diff to own outside review tabs.
+    source = {
+      add_comment = false,
+      add_note = false,
+      add_suggestion = false,
+      add_issue = false,
+      add_praise = false,
+      add_file_comment = false,
+      edit_comment = false,
+      delete_comment = false,
+      list_comments = false,
+      next_comment = false,
+      prev_comment = false,
+      export_clipboard = false,
+      export_file = false,
+      clear_comments = false,
+      submit_review = false,
+      open_review = false,
     },
   },
 }

@@ -39,6 +39,25 @@ local function comments_off()
   return false
 end
 
+vim.api.nvim_create_user_command("IntentDiffComment", function(opts)
+  if comments_off() then return end
+  local location = {}
+  if opts.range > 0 then
+    location.line = opts.line1
+    location.line_end = opts.line2
+  end
+  require("intentdiff.comments").add(nil, opts.args ~= "" and opts.args or nil, location)
+end, {
+  nargs = "?",
+  range = true,
+  desc = "intent-diff: add a comment at the source cursor or range",
+})
+
+vim.api.nvim_create_user_command("IntentDiffCommentFile", function(opts)
+  if comments_off() then return end
+  require("intentdiff.comments").add_file(nil, opts.args ~= "" and opts.args or nil)
+end, { nargs = "?", desc = "intent-diff: add a source file comment" })
+
 vim.api.nvim_create_user_command("IntentDiffCommentsYank", function()
   if comments_off() then
     return
@@ -73,3 +92,8 @@ vim.api.nvim_create_user_command("IntentDiffCommentsSubmit", function()
   end
   require("intentdiff.comments").submit()
 end, { desc = "intent-diff: submit the review to the pull request" })
+
+vim.api.nvim_create_user_command("IntentDiffCommentsOpen", function()
+  if comments_off() then return end
+  require("intentdiff").open("")
+end, { desc = "intent-diff: open the current branch review" })

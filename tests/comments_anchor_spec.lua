@@ -54,6 +54,11 @@ describe("comments.anchor", function()
     assert.is_false(anchor.covers(hunk_list, { intent_title = "Some intent" }))
   end)
 
+  it("never anchors a stale source comment", function()
+    assert.is_false(anchor.covers(hunk_list,
+      { file = "a.ts", line = 12, side = "new", stale = true }))
+  end)
+
   it("parses the PR diff from a real repository", function()
     local repo = helpers.make_repo({ ["a.ts"] = "1\n2\n3\n4\n5\n" })
     helpers.git(repo, "branch", "-M", "main")

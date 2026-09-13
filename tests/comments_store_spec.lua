@@ -23,6 +23,7 @@ describe("comments.store", function()
     assert.equals("a.lua", c.file)
     assert.equals(5, c.line)
     assert.is_number(c.created_at)
+    assert.is_string(c.id)
     assert.equals(1, s.count())
   end)
 
@@ -39,6 +40,20 @@ describe("comments.store", function()
     local c = s.add({ file = "a.lua", line = 5, side = "old", type = "issue", text = "old side" })
     assert.is_truthy(c)
     assert.equals(2, s.count())
+  end)
+
+  it("keeps old-side coordinates from different bases independent", function()
+    assert.truthy(s.add({
+      file = "a.lua", line = 4, side = "old", base_revision = "aaa",
+      type = "note", text = "one",
+    }))
+    assert.truthy(s.add({
+      file = "a.lua", line = 4, side = "old", base_revision = "bbb",
+      type = "note", text = "two",
+    }))
+    assert.equals(2, s.count())
+    assert.equals("one", s.get_at_line("a.lua", 4, "old", "aaa").text)
+    assert.equals("two", s.get_at_line("a.lua", 4, "old", "bbb").text)
   end)
 
   it("refuses a range that overlaps an existing comment", function()
@@ -139,6 +154,28 @@ describe("comments.store", function()
     s.update(c, "issue", "y")
     s.delete(c)
     assert.equals(3, n)
+  end)
+
+  it("updates moving locations in one change event", function()
+    local a = s.add({ file = "a.lua", line = 2, side = "new", type = "note", text = "a" })
+    local b = s.add({ file = "b.lua", line = 3, side = "new", type = "note", text = "b" })
+    local changes = 0
+    s.on_change(function() changes = changes + 1 end)
+    s.update_locations({
+      { id = a.id, line = 5, line_end = 7 },
+      { id = b.id, line = 9, stale = true },
+    })
+    assert.equals(1, changes)
+    assert.equals(5, a.line)
+    assert.equals(7, a.line_end)
+    assert.is_true(b.stale)
+  end)
+
+  it("scopes posted status to a forge target", function()
+    local c = s.add({ file = "a.lua", line = 1, side = "new", type = "note", text = "x" })
+    s.mark_posted({ c }, { service = "github", target = "12" })
+    assert.equals(0, #s.unposted({ service = "github", id = "12" }))
+    assert.equals(1, #s.unposted({ service = "github", id = "13" }))
   end)
 
   it("replaces the whole set without firing on_change", function()
